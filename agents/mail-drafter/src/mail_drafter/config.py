@@ -10,6 +10,7 @@ class Settings(BaseAgentSettings):
     email_history_table: str = "email-drafts"
     guardrail_id: str
     guardrail_version: str = "DRAFT"   # use a numbered version ("1") in production
+    embedding_model_id: str
 
     class Config:
         # agents/mail-drafter/.env (this file is at agents/mail-drafter/src/mail_drafter/)

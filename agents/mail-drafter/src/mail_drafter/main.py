@@ -1,12 +1,10 @@
 import os
 import sys
 import logging
-from typing import Dict, Any, Annotated, TypedDict
+from typing import Dict, Any
 from datetime import datetime
 import boto3
-import json
 from langgraph.graph import StateGraph, START, END
-from langgraph.graph.message import add_messages
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import interrupt, Command
 from langgraph.config import get_store
@@ -14,11 +12,15 @@ from langchain_core.messages import BaseMessage, AnyMessage, SystemMessage, Huma
 from mail_drafter.config import settings
 from langchain_aws import ChatBedrockConverse
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from strands import Agent
 from agent_shared.dynamodb_store import DynamoDBStore
+from agent_shared.dynamodb_aws_store import DynamoDBAWSStore
 import uuid
-from botocore.exceptions import ClientError, ParamValidationError
+from mail_drafter.state import AgentState
+from fastapi.middleware.cors import CORSMiddleware
+from mail_drafter.output import ClarifierDecision, ReviewDecision, DraftOutput
+from mail_drafter.invoke_agent_runtime import invoke_as_user
 
 LOG_DIR = "logs"
 MAX_CLARIFICATION_ROUNDS = 5
@@ -29,7 +31,13 @@ class InvocationRequest(BaseModel):
 class InvocationResponse(BaseModel):
     output: Dict[str, Any]
 
-app = FastAPI(title="Strands Agent Server", version="1.0.0")
+app = FastAPI(title="Mail Drafter", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -61,23 +69,7 @@ def format_conversation(messages):
     logger.info(f"Conversation History: {formatted_message}")    
     return formatted_message
 
-GUARDRAIL_CONFIG = {
-    "guardrailIdentifier": settings.guardrail_id,
-    "guardrailVersion": settings.guardrail_version,
-    "trace": "enabled",   # "enabled" | "enabled_full" | "disabled"; shows why it intervened
-}
-
-sonet_model = ChatBedrockConverse(
-        # claude sonet will have to be used via inference profile.
-        model_id=settings.model_id,  # cross-region inference profile
-        region_name=settings.aws_region,
-        temperature=1,
-        provider='anthropic'
-        #guardrail_config=GUARDRAIL_CONFIG
-    )
-
-# Model for reviewer
-opus_model = ChatBedrockConverse(
+model = ChatBedrockConverse(
         # claude sonet will have to be used via inference profile.
         model_id=settings.model_id,  # cross-region inference profile
         region_name=settings.aws_region,
@@ -87,30 +79,10 @@ opus_model = ChatBedrockConverse(
     )
 
 
-class ClarifierDecision(BaseModel):
-    ready: bool = Field(description="True if the conversation already contains every concrete detail needed to produce final content with no placeholders. False if anything is missing.")
-    question: str = Field(default="", description="If ready is false, a single clear question asking for the missing detail(s). Empty string if ready is true.")
+gatherer_model_structured = model.with_structured_output(ClarifierDecision)
+reviewer_model_structured = model.with_structured_output(ReviewDecision)
+drafter_model_structured = model.with_structured_output(DraftOutput)
 
-class ReviewDecision(BaseModel):
-    decision: str = Field(description="Either 'approve' or 'revise'")
-    reason: str = Field(description="The reason for the decision")
-
-gatherer_model = sonet_model.with_structured_output(ClarifierDecision)
-reviewer_model = opus_model.with_structured_output(ReviewDecision)
-
-class AgentState(TypedDict):
-    messages: Annotated[list, add_messages]
-    user_id: str
-    user_query: str
-    draft_response: str
-    draft_calls: int
-    reviewer_calls: int
-    review_decision: str
-    review_reason: str
-    revision_count: int
-    ready: bool
-    pending_question: str
-    clarification_rounds: int
 
 ## Gatherer agent ###
 ## Checks whether the conversation so far has enough concrete detail to produce final
@@ -119,7 +91,7 @@ class AgentState(TypedDict):
 ## interrupt() replays this node from the top, and skipping straight to interrupt()
 ## when a question is already pending avoids a wasted duplicate call.
 
-def gatherer_agent(state):
+def gatherer_agent(state: AgentState) -> AgentState:
     logger.info("Gatherer agent started..!")
     question = state.get("pending_question", "")
 
@@ -135,7 +107,7 @@ def gatherer_agent(state):
             {format_conversation(state.get('messages', []))}
         """)
 
-        decision = gatherer_model.invoke([system_msg])
+        decision = gatherer_model_structured.invoke([system_msg])
         logger.info(f"Gatherer decision: {decision}")
         state["clarification_rounds"] = state.get("clarification_rounds", 0) + 1
 
@@ -166,21 +138,37 @@ def gatherer_agent(state):
     state["ready"] = False
     return state
 
-def gatherer_router(state) -> str:
+def gatherer_router(state: AgentState) -> str:
     return "drafter_agent" if state.get("ready") else "gatherer_agent"
 
 # This is the drafter agent who plans and writes the final content in one pass
+def get_past_email_draft(state: AgentState):
+    namespace = ("emails", state['merchant_id'], state['user_id'])
+    past_drafts = get_store().search(namespace, limit=5)
+    past_drafts_text = "\n\n".join(
+            f"- {item.value.get('content', '')}" for item in past_drafts
+        ) or "No past drafts on file for this user."
+    return past_drafts_text
 
-def drafter_agent(state):
+def get_past_email_draft_(state: AgentState):
+    past_drafts = get_store().search((state['user_id'], "emails"), limit=5)
+    past_drafts_text = "\n\n".join(
+            f"- {item.value.get('content', '')}" for item in past_drafts
+        ) or "No past drafts on file for this user."
+    return past_drafts_text
+
+def drafter_agent(state : AgentState) -> AgentState:
 
     state['draft_calls'] += 1
     logger.info(f"Drafter call # {state['draft_calls']}")
 
-    past_drafts = get_store().search((state['user_id'], "emails"), limit=5)
-    past_drafts_text = "\n\n".join(
-        f"- {item.value.get('content', '')}" for item in past_drafts
-    ) or "No past drafts on file for this user."
+    # past_drafts = get_store().search((state['user_id'], "emails"), limit=5)
+    # past_drafts_text = "\n\n".join(
+    #     f"- {item.value.get('content', '')}" for item in past_drafts
+    # ) or "No past drafts on file for this user."
 
+    past_drafts_text = get_past_email_draft(state)
+    
     system_msg = SystemMessage(f"""
 
         You are a drafting agent in a multi agent AI system.
@@ -201,16 +189,17 @@ def drafter_agent(state):
 
     """)
 
-    response = sonet_model.invoke([system_msg])
-    draft_respose = response.content if hasattr(response, "content") else str(response)
-    state['draft_response'] = draft_respose
-    write_text_file(f"draft_output_{state['draft_calls']}.txt", draft_respose)
-    logger.info(f"Drafter output {[state['draft_calls']]} : {draft_respose}")
+    response = drafter_model_structured.invoke([system_msg])
+    state['draft_response'] = response.content
+    state['email_category'] = response.email_category
+
+    write_text_file(f"draft_output_{state['draft_calls']}.txt", response.content)
+    logger.info(f"Drafter output {[state['draft_calls']]} : {response.content}")
     return state
 
 # This is the reviewer agent
 # Review can be done by using a different model.
-def reviewer_agent(state):
+def reviewer_agent(state: AgentState) -> AgentState:
     state['reviewer_calls'] += 1
     logger.info(f"Reviewer call # {state['reviewer_calls']}")
 
@@ -234,7 +223,7 @@ def reviewer_agent(state):
         give a reason for your decision.
     """)
 
-    decision = reviewer_model.invoke([system_msg])
+    decision = reviewer_model_structured.invoke([system_msg])
     logger.info(f"Reviewer decision: {decision}")
 
     state['review_decision'] = decision.decision
@@ -253,7 +242,7 @@ def review_router(state) -> str:
     state['revision_count'] = state['revision_count'] + 1
     return "drafter_agent"
 
-#Define the workflow
+#Define the Agent workflow
 agent_builder = StateGraph(AgentState)
 
 agent_builder.add_node("gatherer_agent", gatherer_agent)
@@ -282,7 +271,17 @@ agent_builder.add_conditional_edges(
 # Compile the workflow
 # Use a durable checkpointer in production - backed by a database
 checkpointer = InMemorySaver()
-store = DynamoDBStore(table_name=settings.email_history_table, region_name=settings.aws_region)
+_store = DynamoDBStore(table_name=settings.email_history_table, region_name=settings.aws_region)
+
+## Learning purpose - AWS DynamoDBStore
+memory = DynamoDBAWSStore(
+    table_name="email-drafts-memory",
+    aws_region=settings.aws_region,
+    embedding_model_id=settings.embedding_model_id,
+    dims=1536
+)
+store = memory.store
+
 agent = agent_builder.compile(checkpointer=checkpointer, store=store)
 
 # Show the agent
@@ -317,6 +316,7 @@ async def invoke_agent(request: InvocationRequest):
         user_query = request.input.get("prompt", "")
         user_id = request.input.get("user_id", "")
         session_id = request.input.get("session_id", "")
+        merchant_id = request.input.get("merchant_id", "")
 
         if not user_query:
             raise HTTPException(
@@ -332,6 +332,11 @@ async def invoke_agent(request: InvocationRequest):
             raise HTTPException(
                 status_code=400,
                 detail="No user_id found in input. Please provide a 'user_id' key so drafted emails can be saved to that user's history."
+            )
+        if not merchant_id:
+            raise HTTPException(
+                status_code= 400,
+                detail="No merchant_id found in input. Please provide a 'merchant_id' in input data"
             )
         
         #Apply guardrails
@@ -350,6 +355,7 @@ async def invoke_agent(request: InvocationRequest):
             result = agent.invoke(Command(resume=user_query), config=config)
         else:
             initial_state = {
+                "merchant_id": merchant_id,
                 "messages": [HumanMessage(user_query)],
                 "user_id": user_id,
                 "user_query": user_query,
@@ -362,7 +368,9 @@ async def invoke_agent(request: InvocationRequest):
                 "ready": False,
                 "pending_question": "",
                 "clarification_rounds": 0,
+                "email_category":""
             }
+            ## When invoking the agent/graph, the result is current state of the graph.
             result = agent.invoke(initial_state, config=config)
 
         if result.get("__interrupt__"):
@@ -400,15 +408,44 @@ async def invoke_agent(request: InvocationRequest):
 
         ## save data into the store
         created_at = datetime.utcnow().isoformat()
-        store.put((user_id, "emails"), created_at, {
+        memory_id = str(uuid)
+        '''
+        Putting an entry into persistence store
+            #store.put(<namespace>, <memory_id>, <content>)
+        
+        Memories are namespaced by a tuple, which is (<user_id>, "memories") in the following example. 
+        The namespace can be any length and represent anything, does not have to be user specific.    
+        ex: 
+            user_id = "semika"
+            namespace_for_memory = (user_id, "emails")
+
+            namespace_for_categories = (user_id, "email_category") // personal, office etc
+
+        User random unique UUID for "memory_id"
+
+        The content is a a dictionary object.    
+        '''
+
+        namespace = ("emails", merchant_id, user_id)
+        store.put(namespace, str(uuid.uuid4()), {
+            "user_id": user_id,
             "session_id": session_id,
             "request_summary": result['user_query'],
             "content": result['draft_response'],
+            "email_category":result['email_category']
         })
+
+        # store.put((user_id, "emails"), created_at, {
+        #     "user_id": user_id,
+        #     "session_id": session_id,
+        #     "request_summary": result['user_query'],
+        #     "content": result['draft_response'],
+        #     "email_category":result['email_category']
+        # })
 
         response_payload = {
             "status": "completed",
-            "message": final_output,
+            "message": result['draft_response'],
             "session_id": session_id,
             "timestamp": created_at,
         }
@@ -430,108 +467,6 @@ async def invoke_agent(request: InvocationRequest):
 async def get_email_history(user_id: str):
     items = store.search((user_id, "emails"), limit=100)
     return {"user_id": user_id, "emails": [item.dict() for item in items]}
-
-# Invoke the agent runtime as a specific user. 
-# This is useful for multi-user scenarios where you want to maintain separate sessions or contexts for each user.
-def invoke_as_user(prompt: str, user_id: str, session_id: str | None = None):
-    # A UUID is 36 characters, satisfying the AgentCore session ID requirement.
-    runtime_session_id = session_id or str(uuid.uuid4())
-
-    agent_core_client = boto3.client(
-        "bedrock-agentcore",
-        region_name=settings.aws_region,
-    )
-
-    # This structure must exactly match what your agent entry point expects.
-    request_payload = {
-        "input": {
-            "prompt": prompt,
-            "user_id": user_id,
-            "session_id": runtime_session_id,
-        }
-    }
-
-    # AgentCore expects bytes/file-like data, not a plain Python string.
-    payload_bytes = json.dumps(request_payload).encode("utf-8")
-
-    try:
-        print("Agent ARN:", settings.agent_arn)
-        print("Region:", settings.aws_region)
-        print("Runtime session ID:", runtime_session_id)
-        print("Payload:", json.dumps(request_payload, indent=2))
-
-        response = agent_core_client.invoke_agent_runtime(
-            agentRuntimeArn=settings.agent_arn,
-            runtimeSessionId=runtime_session_id,
-            qualifier="DEFAULT",
-            contentType="application/json",
-            accept="application/json",
-            payload=payload_bytes,
-        )
-
-        response_body = response["response"].read()
-        response_text = response_body.decode("utf-8")
-
-        print("Status code:", response.get("statusCode"))
-        print("Content type:", response.get("contentType"))
-        print("Raw response:", response_text)
-
-        if not response_text:
-            return None
-
-        return json.loads(response_text)
-
-    except ParamValidationError as exc:
-        print("Invalid Boto3 request parameters:", str(exc))
-        raise
-
-    except ClientError as exc:
-        error_response = exc.response
-
-        print(
-            "AgentCore ClientError:",
-            json.dumps(error_response, indent=2, default=str),
-        )
-
-        raise
-
-    except Exception as exc:
-        print(
-            f"Unexpected AgentCore invocation error: "
-            f"{type(exc).__name__}: {exc}"
-        )
-        raise
-
-def invoke_as_user_(user_id, session_id, prompt):
-    try:
-        agent_core_client = boto3.client('bedrock-agentcore', region_name=settings.aws_region)
-        payload = json.dumps({
-            "input": {
-                "prompt": prompt,
-                "user_id": user_id,
-                "session_id": session_id
-                }
-        })
-
-        response = agent_core_client.invoke_agent_runtime( 
-            agentRuntimeArn=settings.agent_arn,
-            runtimeSessionId = session_id,  # Must be 33+ chars
-            payload = payload,
-            qualifier="DEFAULT"
-        )
-
-        # For detail list of all the supported parameters for invoke_agent_runtime, refer to:
-        # https://docs.aws.amazon.com/bedrock-agentcore/latest/APIReference/API_InvokeAgentRuntime.html
-
-        response_body = response['response'].read()
-        response_data = json.loads(response_body)
-        print("Agent Response:", response_data)
-        return response_data
-        
-    except Exception as e:
-        print(f"Error invoking Agent Runtime: {str(e)}")
-        raise e
-
 
 # This API end point for local testing only.
 @app.post("/invoke-agent-as-user", response_model=InvocationResponse)        

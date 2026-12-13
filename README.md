@@ -41,8 +41,11 @@ In VS Code select `./.venv/bin/python` as the interpreter.
 ### Managing dependencies
 
 > uv add --package mail-drafter langchain      # dependency of one agent
+
 > uv add --package agent-shared boto3          # dependency of the shared code
+
 > uv add --dev pytest                          # local tooling only
+
 > uv add --group sandbox some-lib              # used only by sandbox/ scripts
 
 ### Adding a new agent
@@ -160,7 +163,9 @@ ex : git@github.com:semika/my-custom-mcp.git
 
 Then you need to append the prefix:
 
-ex : git@github.com-personal:semika/my-custom-mcp.git
+ex : 
+> git@github.com-personal:semika/my-custom-mcp.git
+> git@github.com-company:semika/xxx.git (For comapny one)   
 
 > git remote set-url origin git@github.com-personal:semika/aws-cognito.git
 
