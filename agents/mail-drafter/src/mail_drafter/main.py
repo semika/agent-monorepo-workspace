@@ -97,7 +97,24 @@ def gatherer_agent(state: AgentState) -> AgentState:
 
     if not question:
         system_msg = SystemMessage(f"""
-            You are a requirements-gathering agent in a multi agent AI system.
+            You are a details-gathering agent to make email draft in a multi agent AI system.
+         
+            You need to gather necessary details from the end user before drafing the final email.
+
+            The following informations are mandatory before making the emai draft.
+            1. Recipient name.
+            2. The purpose of the email.
+            3. Informations like date, time where relevent to user requirement.
+            4. The name must appear in the signature.
+               ex: Best Regards
+                   Jake Thomsan
+            
+            You need to adhear to the following rules,
+
+            1. Do not ask any sensitive informations like Credit Card numbers, bank account numbers etc. 
+            2. Do not ask any PII except Name for the signature.
+            3. Do not make the content lengthy. 
+            4. Do not try to perform any attachments.      
 
             Look at the conversation so far and decide whether there is enough concrete
             information to produce the user's requested content with no placeholders left
@@ -105,6 +122,8 @@ def gatherer_agent(state: AgentState) -> AgentState:
 
             Conversation so far:
             {format_conversation(state.get('messages', []))}
+
+            Do not
         """)
 
         decision = gatherer_model_structured.invoke([system_msg])
